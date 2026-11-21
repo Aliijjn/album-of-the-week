@@ -42,7 +42,7 @@ test('draw is user-first and users cannot repeat before the round completes', ()
   store.addAlbum('guild', 'bob', 'B', 'Artist');
   const sizes: number[] = [];
   const first = store.reserveDue('guild', store.guild('guild').next_run!, size => { sizes.push(size); return 0; })!;
-  assert.deepEqual(sizes, [2, 5]);
+  assert.deepEqual(sizes, [2]);
   assert.equal(first.user_id, 'alice');
   store.markSent(first.id, 'message');
   assert.equal(pick(store).user_id, 'bob');
@@ -50,6 +50,15 @@ test('draw is user-first and users cannot repeat before the round completes', ()
   assert.equal(third.user_id, 'alice');
   assert.equal(third.round, 2);
   assert.equal(store.history('other').length, 0);
+});
+
+test('each user queue is first-in, first-out, and renaming keeps an album’s place', () => {
+  const store = fixture();
+  const first = store.addAlbum('guild', 'alice', 'First', 'Artist');
+  store.addAlbum('guild', 'alice', 'Second', 'Artist');
+  store.addAlbum('guild', 'alice', 'Third', 'Artist');
+  store.rename('guild', 'alice', false, 'queue', first.id, 'First (Renamed)');
+  assert.deepEqual([pick(store), pick(store), pick(store)].map(p => p.title), ['First (Renamed)', 'Second', 'Third']);
 });
 
 test('late joiners get one current-round turn, without historical catch-up', () => {

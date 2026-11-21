@@ -443,9 +443,9 @@ export class Store {
     }
     const user = eligible[choose(eligible.length)];
     if (!user) throw new Error('Random selector returned an invalid user index.');
-    const albums = this.albums(guildId, user.user_id);
-    const album = albums[choose(albums.length)];
-    if (!album) throw new Error('Random selector returned an invalid album index.');
+    // Each user's queue is first-in, first-out: their oldest submission is picked.
+    const album = this.albums(guildId, user.user_id)[0];
+    if (!album) throw new Error('Selected user has no queued albums.');
     this.db.query('UPDATE participants SET last_round=? WHERE guild_id=? AND user_id=?').run(round, guildId, user.user_id);
     this.db.query('DELETE FROM albums WHERE id=?').run(album.id);
     const nonce = randomUUID().replaceAll('-', '').slice(0, 24);

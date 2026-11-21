@@ -77,7 +77,7 @@ const helpSections: { key: HelpSection; label: string; intro: string; tips: stri
   { key: 'listen', label: 'Listen & rate', intro: 'Your current album, ratings and listening history.',
     tips: 'Rate from 0 to 10, including decimals such as **8.5**. Omit album to rate the active pick. Rating again replaces your score. Scores and averages appear when the next album is picked. Your personal timezone affects picker dates only.' },
   { key: 'queue', label: 'Your queue', intro: 'Add and manage albums waiting to be picked.',
-    tips: 'Queue up to **5 albums**. Rename works on queued albums only and leaves the artist unchanged if omitted. You can rename your own submissions; members with **Manage Server** can rename any queued album. Remove only affects your own queue.' },
+    tips: 'Queue up to **5 albums**. When it is your turn, your **oldest** queued album is picked. Rename works on queued albums only and leaves the artist unchanged if omitted. You can rename your own submissions; members with **Manage Server** can rename any queued album. Remove only affects your own queue.' },
   { key: 'admin', label: 'Admin', intro: 'Manage the schedule, album history and rotation. All commands here require **Manage Server**.',
     tips: 'Dates accept Discord timestamps or an explicit timezone, such as `2026-10-11T12:00+02:00`. Edits preserve ratings; deleting history removes its ratings. The active album cannot be deleted. Round counters are each user’s **last selected round**, not lifetime pick counts.' },
 ];
