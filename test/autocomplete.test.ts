@@ -1,52 +1,52 @@
 import assert from 'node:assert/strict';
-import { test, onTestFinished } from 'bun:test';
+import { test } from 'bun:test';
 import { PermissionsBitField, PermissionFlagsBits, type AutocompleteInteraction, type ChatInputCommandInteraction } from 'discord.js';
 import { Store } from '../src/store.js';
+import { memoryStore } from './pglite.js';
 import { handleAutocomplete, parseAlbum, pickedTime } from '../src/autocomplete.js';
 import { handleCommand } from '../src/discord.js';
 import { commands } from '../src/commands.js';
 
-function publish(store: Store, title: string, guild = 'g', owner = 'owner') {
-  store.addAlbum(guild, owner, title, 'Artist');
-  const pick = store.reserveDue(guild, store.guild(guild).next_run!)!;
-  store.markSent(pick.id, 'message');
+async function publish(store: Store, title: string, guild = 'g', owner = 'owner') {
+  await store.addAlbum(guild, owner, title, 'Artist');
+  const pick = (await store.reserveDue(guild, (await store.guild(guild)).next_run!))!;
+  await store.markSent(pick.id, 'message');
   return pick;
 }
 
-test('search filters before limiting and respects server, ownership, delivery and rating visibility', () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  for (const guild of ['g', 'other']) store.configure(guild, 'channel', 'role', undefined, 0);
-  const old = publish(store, 'Rare ÉCHO');
-  for (let i = 0; i < 27; i++) publish(store, `Album ${i}`);
-  const latest = store.history('g')[0]!;
-  publish(store, 'Foreign', 'other');
-  const ownQueue = store.addAlbum('g', 'owner', 'Own queued', 'Artist');
-  const otherQueue = store.addAlbum('g', 'someone', 'Other queued', 'Artist');
+test('search filters before limiting and respects server, ownership and delivery', async () => {
+  const store = await memoryStore();
+  for (const guild of ['g', 'other']) await store.configure(guild, 'channel', 'role', undefined, 0);
+  const old = await publish(store, 'Rare ÉCHO');
+  for (let i = 0; i < 27; i++) await publish(store, `Album ${i}`);
+  const latest = (await store.history('g'))[0]!;
+  await publish(store, 'Foreign', 'other');
+  const ownQueue = await store.addAlbum('g', 'owner', 'Own queued', 'Artist');
+  const otherQueue = await store.addAlbum('g', 'someone', 'Other queued', 'Artist');
   const search = (command: 'rename' | 'remove' | 'rate' | 'ratings', query = '', admin = false) => store.searchAlbums('g', 'owner', command, admin, query);
-  assert.equal(search('rate').length, 25);
-  assert.equal(search('rate', 'artist écho')[0]?.id, old.id);
-  assert.equal(search('rate', 'foreign').length, 0);
-  assert.equal(search('rate')[0]?.id, latest.id);
-  assert.ok(!search('ratings').some(a => a.id === latest.id));
-  assert.deepEqual(search('remove', '', true).map(a => a.id), [ownQueue.id]);
-  assert.equal(search('rename', 'Other queued').length, 0);
-  assert.equal(search('rename', 'Other queued', true)[0]?.id, otherQueue.id);
-  assert.equal(search('rename', 'Rare').length, 0);
-  assert.equal(store.searchAlbums('g', 'owner', 'edit', true, 'Rare')[0]?.kind, 'pick');
-  assert.equal(store.searchAlbums('g', 'someone', 'rename', false, 'Rare').length, 0);
-  store.reserveNow('g');
-  assert.ok(search('rate').every(a => a.id !== store.pending('g')!.id));
-  assert.ok(search('ratings').some(a => a.id === latest.id));
+  assert.equal((await search('rate')).length, 25);
+  assert.equal((await search('rate', 'artist écho'))[0]?.id, old.id);
+  assert.equal((await search('rate', 'foreign')).length, 0);
+  assert.equal((await search('rate'))[0]?.id, latest.id);
+  assert.ok((await search('ratings')).some(a => a.id === latest.id));
+  assert.deepEqual((await search('remove', '', true)).map(a => a.id), [ownQueue.id]);
+  assert.equal((await search('rename', 'Other queued')).length, 0);
+  assert.equal((await search('rename', 'Other queued', true))[0]?.id, otherQueue.id);
+  assert.equal((await search('rename', 'Rare')).length, 0);
+  assert.equal((await store.searchAlbums('g', 'owner', 'edit', true, 'Rare'))[0]?.kind, 'pick');
+  assert.equal((await store.searchAlbums('g', 'someone', 'rename', false, 'Rare')).length, 0);
+  await store.reserveNow('g');
+  const pending = (await store.pending('g'))!;
+  assert.ok((await search('rate')).every(a => a.id !== pending.id));
+  assert.ok((await search('ratings')).some(a => a.id === latest.id));
 });
 
 test('autocomplete returns bounded labels, distinct repeat picks, and typed selection values', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  store.configure('g', 'channel', 'role', undefined, 0);
-  publish(store, 'A'.repeat(150));
-  publish(store, 'A'.repeat(150));
-  store.addAlbum('g', 'someone', 'Queued', 'Artist');
+  const store = await memoryStore();
+  await store.configure('g', 'channel', 'role', undefined, 0);
+  await publish(store, 'A'.repeat(150));
+  await publish(store, 'A'.repeat(150));
+  await store.addAlbum('g', 'someone', 'Queued', 'Artist');
   let choices: { name: string; value: string }[] = [];
   let query = '';
   let command = 'rename';
@@ -74,13 +74,12 @@ test('autocomplete returns bounded labels, distinct repeat picks, and typed sele
   assert.throws(() => parseAlbum('queue:1', 'pick'), /Select an album/);
 });
 
-test('submitted selections enforce ownership, server and reveal checks even when forged or stale', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  for (const guild of ['g', 'other']) store.configure(guild, 'channel', 'role', undefined, 0);
-  const active = publish(store, 'Active');
-  const foreign = publish(store, 'Foreign', 'other');
-  const queue = store.addAlbum('g', 'owner', 'Queue', 'Artist');
+test('submitted selections enforce ownership and server checks even when forged or stale', async () => {
+  const store = await memoryStore();
+  for (const guild of ['g', 'other']) await store.configure(guild, 'channel', 'role', undefined, 0);
+  await publish(store, 'Active');
+  const foreign = await publish(store, 'Foreign', 'other');
+  const queue = await store.addAlbum('g', 'owner', 'Queue', 'Artist');
   let command = 'remove';
   let selected = `queue:${queue.id}`;
   let reply = '';
@@ -91,9 +90,6 @@ test('submitted selections enforce ownership, server and reveal checks even when
   } as unknown as ChatInputCommandInteraction;
   await handleCommand(interaction, store);
   assert.match(reply, /not in your queue/);
-  command = 'ratings'; selected = `pick:${active.id}`;
-  await handleCommand(interaction, store);
-  assert.match(reply, /hidden/);
   command = 'rate'; selected = `pick:${foreign.id}`;
   await handleCommand(interaction, store);
   assert.match(reply, /this server/);
@@ -108,7 +104,7 @@ test('submitted selections enforce ownership, server and reveal checks even when
   assert.match(reply, /not in your queue/);
 });
 
-test('album commands register searchable string options and rate keeps selection optional', () => {
+test('album commands register searchable string options and rate keeps selection optional', async () => {
   const options = commands[0]!.toJSON().options!;
   for (const name of ['rename', 'remove', 'rate', 'ratings']) {
     const queue = options.find(o => o.name === 'queue')!;
@@ -124,10 +120,9 @@ test('album commands register searchable string options and rate keeps selection
 
 
 test('picker times use personal timezone, daylight saving, locale and server fallback', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  store.configure('g', 'channel', 'role', { weekday: 0, hour: 12, minute: 0, timezone: 'Asia/Tokyo' }, 0);
-  publish(store, 'Album');
+  const store = await memoryStore();
+  await store.configure('g', 'channel', 'role', { weekday: 0, hour: 12, minute: 0, timezone: 'Asia/Tokyo' }, 0);
+  await publish(store, 'Album');
   let label = '';
   const command = 'rate';
   const interaction = {
@@ -137,16 +132,16 @@ test('picker times use personal timezone, daylight saving, locale and server fal
   } as unknown as AutocompleteInteraction;
   await handleAutocomplete(interaction, store);
   assert.match(label, /GMT\+9/);
-  store.setUserTimezone('owner', 'Europe/Amsterdam');
+  await store.setUserTimezone('owner', 'Europe/Amsterdam');
   await handleAutocomplete(interaction, store);
   assert.match(label, /GMT\+1/);
   assert.doesNotMatch(label, /T\d\d:|\.000Z/);
   assert.match(pickedTime(Date.parse('2026-10-11T10:54:20.651Z'), 'Europe/Amsterdam'), /12:54 GMT\+2/);
   assert.match(pickedTime(Date.parse('2026-12-11T10:54:20.651Z'), 'Europe/Amsterdam'), /11:54 GMT\+1/);
   assert.notEqual(pickedTime(0, 'UTC', 'en-US'), pickedTime(0, 'UTC', 'nl'));
-  assert.throws(() => store.setUserTimezone('owner', 'invalid'), /valid timezone/);
-  assert.equal(store.userTimezone('owner'), 'Europe/Amsterdam');
-  store.setUserTimezone('owner', null);
+  await assert.rejects(() => store.setUserTimezone('owner', 'invalid'), /valid timezone/);
+  assert.equal(await store.userTimezone('owner'), 'Europe/Amsterdam');
+  await store.setUserTimezone('owner', null);
   await handleAutocomplete(interaction, store);
   assert.match(label, /GMT\+9/);
 });

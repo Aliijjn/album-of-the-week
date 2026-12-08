@@ -1,7 +1,7 @@
 # Album of the week
 
 A Discord bot that gives each server one shared album to listen to each week. Default schedule: Sunday at 12:00 UTC/GMT.
-Uses Bun, TypeScript, Express, discord.js and SQLite. Vibe coded for 99% by Astra :))
+Uses Bun, TypeScript, Express, discord.js and Postgres. Vibe coded for 99% by Astra :))
 
 ## Run in WSL
 
@@ -15,8 +15,9 @@ cp .env.example .env
 1. Create an application and bot in the [Discord Developer Portal](https://discord.com/developers/applications). Put its bot token in `DISCORD_TOKEN` and application ID in `DISCORD_APPLICATION_ID` in `.env`. Keep the token private.
 2. Install the bot in your server with the `bot` and `applications.commands` scopes. Grant **View Channel**, **Send Messages** and **Embed Links** in the announcement channel. No privileged gateway intents are needed.
 3. Create a mentionable role named `album-of-the-week` (or choose another role during setup). Alternatively, allow the bot **Mention Everyone** in that channel. The bot restricts announcement mentions to the configured role.
-4. Optionally set `DISCORD_GUILD_ID` to your test server ID for server-scoped commands. Leave it empty for global registration. Registration replaces this application's commands in the selected scope; it is intentionally separate from startup.
-5. Register and start:
+4. Put a Postgres connection string in `DATABASE_URL`, for example a [Neon](https://neon.tech) database (use its pooled connection string). On startup the bot creates its tables in the `aotw` schema if they do not exist yet; it does not touch other schemas.
+5. Optionally set `DISCORD_GUILD_ID` to your test server ID for server-scoped commands. Leave it empty for global registration. Registration replaces this application's commands in the selected scope; it is intentionally separate from startup.
+6. Register and start:
 
 ```bash
 bun run register
@@ -58,7 +59,7 @@ bun run start
 | `/aotw admin set-round user round` | Set a user’s last selected round, from 0 through the current server round |
 
 
-Ratings and averages stay hidden until the next album is picked, whether scheduled or rerolled. The active album is excluded from the leaderboard. Your rating confirmation shows your own score. Once revealed, individual scores are available through `/aotw ratings album:<selection>`. Previous ratings can still be updated with `/aotw rate score:8.5 album:<selection>`.
+Ratings and averages are visible right away, also for the active album, so the bot and the website show the same scores. Individual scores are available through `/aotw ratings album:<selection>`. Previous ratings can still be updated with `/aotw rate score:8.5 album:<selection>`.
 
 The `album` option is a searchable picker: type part of the title or artist, then select a suggestion. It shows up to 25 matches; narrow your search to find older albums. Rename only offers queued albums. Admin edit offers historical and active albums. Picked albums include their selection date and time in your saved timezone (or the server timezone by default), formatted using your Discord language to distinguish repeat picks. Only entries you can change are suggested. Omit `album` when rating the active album.
 
@@ -66,30 +67,33 @@ For queue rename, the artist is unchanged if omitted. Editing an announced album
 
 ## Deploy to Railway
 
-Deploy the repository using its Dockerfile. Attach a **Railway Volume** to the bot service with mount path `/app/data`. Railway does not support Dockerfile `VOLUME` instructions; configure persistence on the service instead.
-
-Set these service variables:
+Deploy the repository using its Dockerfile. All data lives in Postgres, so the service needs no volume. Set these service variables:
 
 ```text
 DISCORD_TOKEN=<your bot token>
-DATABASE_PATH=/app/data/album-of-the-week.sqlite
-RAILWAY_RUN_UID=0
+DATABASE_URL=<your Postgres connection string>
 ```
 
-`RAILWAY_RUN_UID=0` overrides the image's default `bun` user so the bot can write to Railway's root-owned volume, following [Railway's permissions guidance](https://docs.railway.com/volumes#permissions).
+Keep one replica and disable service sleeping. Leave the start command unset to use the Dockerfile's command. If configuring an HTTP health check, use `/readyz`. Register commands locally using the steps above, then redeploy after saving the variables. Startup logs show record counts, so you can check that the bot is using the database you expect.
 
-**Keep the existing database filename.** Older `.env` examples used `aotw.sqlite`. If that is your database, use `/app/data/aotw.sqlite` instead. You can also omit `DATABASE_PATH`: the bot uses Railway's automatically provided `RAILWAY_VOLUME_MOUNT_PATH` and detects either existing filename. If both exist, explicitly select the right one. Do not manually set `RAILWAY_VOLUME_MOUNT_PATH`; Railway supplies it when a volume is attached.
-
-The bot refuses to start on Railway without a volume or with a database path outside it. It also refuses to create a missing database when it finds an existing database under the other default filename. Startup logs show the resolved path, whether the file already exists, and record counts so persistence can be checked after a redeploy.
-
-If data disappears on redeployment, inspect the service's existing volume and its files before changing paths. A directory created by the Dockerfile is not persistent by itself. Reattach the original volume if it was detached; do not replace it with a new empty volume. If the old database is still in a running container's temporary storage, stop writes and take a consistent SQLite backup before replacing that deployment. This code change cannot recover a database from a discarded container; use an available backup if needed.
-
-Keep one replica and disable service sleeping. Leave the start command unset to use the Dockerfile's command. If configuring an HTTP health check, use `/readyz`. Register commands locally using the steps above, then redeploy after saving the volume and variables. Mount only `/app/data`, not `/app`, so application files remain available.
-
-Local Docker Compose continues to use the named volume configured in `compose.yaml`:
+Local Docker Compose reads `DATABASE_URL` from `.env`:
 
 ```bash
 docker compose up --build -d
 ```
+
+### Sharing the database
+
+Other applications, such as a website, may read and write the same `aotw` tables. Every transaction that changes a server's queue, participants, picks or rounds first makes sure the server's row exists (`INSERT INTO aotw.guilds(id) VALUES ($1) ON CONFLICT DO NOTHING`) and then locks it with `SELECT ... FROM aotw.guilds WHERE id=$1 FOR UPDATE`. Other writers must follow the same rule. Writes that only change ratings need no lock. The bot records each user's server display name and avatar in `aotw.members` whenever they use a command or button.
+
+## Moving from SQLite
+
+Earlier versions stored everything in a SQLite file. To copy that data into Postgres, stop the old bot, copy its database file (for example `album-of-the-week.sqlite` or `aotw.sqlite` from the Railway volume) to your machine, set `DATABASE_URL` in `.env` and run:
+
+```bash
+bun run migrate:sqlite ./album-of-the-week.sqlite
+```
+
+The script creates the tables if needed and copies servers, participants, queued albums, picks, ratings and timezone preferences in one transaction, keeping their IDs. It refuses to run if any of those tables already contain rows, so it cannot mix two databases. Start the new bot once the copy has finished.
 
 Discord does not expose your device timezone to bots. Set `/aotw timezone timezone:Europe/Amsterdam` once to personalize picker times across servers. Daylight saving is handled automatically; the UTC offset is shown to avoid ambiguity. This does not change the weekly schedule.

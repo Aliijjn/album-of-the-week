@@ -1,7 +1,6 @@
-import { Database } from 'bun:sqlite';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
 import { randomInt, randomUUID } from 'node:crypto';
+import type { Db } from './db.js';
+import { schema } from './schema.js';
 import { defaultSchedule, nextRun, type Schedule } from './schedule.js';
 
 export interface Guild extends Schedule {
@@ -34,8 +33,8 @@ export interface AlbumSummary {
 }
 
 export class UserError extends Error {}
-export interface RatedPick extends Pick { average: number | null; rating_count: number; ratings_revealed: number }
-const revealed = `(p.ended_at IS NOT NULL OR EXISTS (SELECT 1 FROM picks newer WHERE newer.guild_id=p.guild_id AND newer.is_history=0 AND newer.id>p.id))`;
+export interface RatedPick extends Pick { average: number | null; rating_count: number }
+const rated = `p.*, AVG(r.score)::float8 AS average, COUNT(r.user_id)::int AS rating_count`;
 const cleanName = (value: string) => value.normalize('NFKC').trim().replace(/\s+/gu, ' ');
 
 function validateNames(title: string, artist: string): void {
@@ -45,266 +44,212 @@ function validateNames(title: string, artist: string): void {
 }
 
 export class Store {
-  readonly db: Database;
+  constructor(readonly db: Db) {}
 
-  constructor(path: string) {
-    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
-    this.db = new Database(path, { strict: true, create: true });
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = 5000;
-      CREATE TABLE IF NOT EXISTS user_preferences (user_id TEXT PRIMARY KEY, timezone TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS guilds (
-        id TEXT PRIMARY KEY, channel_id TEXT, role_id TEXT, enabled INTEGER NOT NULL DEFAULT 0,
-        weekday INTEGER NOT NULL DEFAULT 0, hour INTEGER NOT NULL DEFAULT 12,
-        minute INTEGER NOT NULL DEFAULT 0, timezone TEXT NOT NULL DEFAULT 'UTC',
-        round INTEGER NOT NULL DEFAULT 1, next_run INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS participants (
-        guild_id TEXT NOT NULL REFERENCES guilds(id), user_id TEXT NOT NULL,
-        last_round INTEGER NOT NULL, PRIMARY KEY(guild_id, user_id)
-      );
-      CREATE TABLE IF NOT EXISTS albums (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, user_id TEXT NOT NULL,
-        title TEXT NOT NULL, artist TEXT NOT NULL, title_key TEXT NOT NULL, artist_key TEXT NOT NULL,
-        FOREIGN KEY(guild_id, user_id) REFERENCES participants(guild_id, user_id),
-        UNIQUE(guild_id, user_id, title_key, artist_key)
-      );
-      CREATE TABLE IF NOT EXISTS picks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL REFERENCES guilds(id),
-        user_id TEXT NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL, round INTEGER NOT NULL,
-        scheduled_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-        nonce TEXT NOT NULL UNIQUE, message_id TEXT,
-        UNIQUE(guild_id, scheduled_at)
-      );
-      CREATE UNIQUE INDEX IF NOT EXISTS one_pending_pick ON picks(guild_id) WHERE status = 'pending';
-      CREATE INDEX IF NOT EXISTS album_owner ON albums(guild_id, user_id);
-      CREATE TABLE IF NOT EXISTS ratings (
-        pick_id INTEGER NOT NULL REFERENCES picks(id) ON DELETE CASCADE,
-        user_id TEXT NOT NULL, score REAL NOT NULL CHECK(score >= 0 AND score <= 10),
-        PRIMARY KEY(pick_id, user_id)
-      );
-    `);
-    const columns = this.db.query('PRAGMA table_info(picks)').all() as { name: string }[];
-    if (!columns.some(column => column.name === 'message_channel_id')) {
-      this.db.exec('ALTER TABLE picks ADD COLUMN message_channel_id TEXT');
-    }
-    for (const name of ['rerolled_by', 'reroll_notice_id', 'summary_json']) {
-      if (!columns.some(column => column.name === name)) this.db.exec(`ALTER TABLE picks ADD COLUMN ${name} TEXT`);
-    }
-    if (!columns.some(column => column.name === 'summary_pages_sent')) {
-      this.db.exec('ALTER TABLE picks ADD COLUMN summary_pages_sent INTEGER NOT NULL DEFAULT 0');
-    }
-    if (!columns.some(column => column.name === 'is_history')) {
-      this.db.exec('ALTER TABLE picks ADD COLUMN is_history INTEGER NOT NULL DEFAULT 0');
-    }
-    if (!columns.some(column => column.name === 'ended_at')) {
-      this.transaction(() => {
-        this.db.exec('ALTER TABLE picks ADD COLUMN ended_at INTEGER');
-        this.db.exec(`UPDATE picks SET ended_at=(SELECT newer.scheduled_at FROM picks newer
-          WHERE newer.guild_id=picks.guild_id AND newer.is_history=0 AND newer.id>picks.id ORDER BY newer.id LIMIT 1)`);
-      });
-    }
-
+  static async open(db: Db): Promise<Store> {
+    await db.exec(schema);
+    return new Store(db);
   }
 
-  close(): void { this.db.close(); }
+  close(): Promise<void> { return this.db.close(); }
 
-  userTimezone(userId: string): string | undefined {
-    return (this.db.query('SELECT timezone FROM user_preferences WHERE user_id=?').get(userId) as { timezone: string } | undefined)?.timezone;
+  private async one<T>(text: string, params: unknown[]): Promise<T | undefined> {
+    return (await this.db.query<T>(text, params))[0];
   }
 
-  setUserTimezone(userId: string, timezone: string | null): void {
+  // Every change to a server's queue, participants, picks or rounds holds its row lock; the website does the same.
+  private locked<T>(guildId: string, work: (store: Store, guild: Guild) => Promise<T>): Promise<T> {
+    return this.db.transaction(async db => {
+      await db.query('INSERT INTO aotw.guilds(id) VALUES ($1) ON CONFLICT DO NOTHING', [guildId]);
+      const [guild] = await db.query<Guild>('SELECT * FROM aotw.guilds WHERE id=$1 FOR UPDATE', [guildId]);
+      return work(new Store(db), guild!);
+    });
+  }
+
+  async userTimezone(userId: string): Promise<string | undefined> {
+    return (await this.one<{ timezone: string }>('SELECT timezone FROM aotw.user_preferences WHERE user_id=$1', [userId]))?.timezone;
+  }
+
+  async setUserTimezone(userId: string, timezone: string | null): Promise<void> {
     if (timezone === null) {
-      this.db.query('DELETE FROM user_preferences WHERE user_id=?').run(userId);
+      await this.db.query('DELETE FROM aotw.user_preferences WHERE user_id=$1', [userId]);
       return;
     }
     try { new Intl.DateTimeFormat('en', { timeZone: timezone }).format(); }
     catch { throw new UserError('Choose a valid timezone, such as Europe/Amsterdam.'); }
-    this.db.query('INSERT INTO user_preferences(user_id,timezone) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET timezone=excluded.timezone').run(userId, timezone);
+    await this.db.query(`INSERT INTO aotw.user_preferences(user_id,timezone) VALUES ($1,$2)
+      ON CONFLICT(user_id) DO UPDATE SET timezone=excluded.timezone`, [userId, timezone]);
   }
 
-  private transaction<T>(work: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = work();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+  async upsertMember(userId: string, name: string, avatarUrl: string | null, now = Date.now()): Promise<void> {
+    await this.db.query(`INSERT INTO aotw.members(user_id,name,avatar_url,updated_at) VALUES ($1,$2,$3,$4)
+      ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, avatar_url=excluded.avatar_url, updated_at=excluded.updated_at`,
+    [userId, name, avatarUrl, now]);
   }
 
-  guild(id: string): Guild {
-    this.db.query('INSERT OR IGNORE INTO guilds(id) VALUES (?)').run(id);
-    return this.db.query('SELECT * FROM guilds WHERE id = ?').get(id) as unknown as Guild;
+  async guild(id: string): Promise<Guild> {
+    await this.db.query('INSERT INTO aotw.guilds(id) VALUES ($1) ON CONFLICT DO NOTHING', [id]);
+    return (await this.one<Guild>('SELECT * FROM aotw.guilds WHERE id=$1', [id]))!;
   }
 
-  configure(id: string, channel: string, role: string, schedule: Schedule = defaultSchedule, now = Date.now()): Guild {
+  async configure(id: string, channel: string, role: string, schedule: Schedule = defaultSchedule, now = Date.now()): Promise<Guild> {
     const next = nextRun(schedule, now);
-    return this.transaction(() => {
-      const previous = this.guild(id);
+    return this.locked(id, async (store, previous) => {
       if (previous.channel_id !== channel) {
         // Already delivered fragments remain in the old channel. Retry the complete sequence in the new one.
-        this.db.query(`UPDATE picks SET reroll_notice_id=NULL, summary_pages_sent=0
-          WHERE guild_id=? AND status='pending'`).run(id);
+        await store.db.query(`UPDATE aotw.picks SET reroll_notice_id=NULL, summary_pages_sent=0
+          WHERE guild_id=$1 AND status='pending'`, [id]);
       }
-      this.db.query(`UPDATE guilds SET channel_id=?, role_id=?, weekday=?, hour=?, minute=?, timezone=?,
-        enabled=1, next_run=? WHERE id=?`).run(channel, role, schedule.weekday, schedule.hour, schedule.minute, schedule.timezone, next, id);
-      return this.guild(id);
+      await store.db.query(`UPDATE aotw.guilds SET channel_id=$1, role_id=$2, weekday=$3, hour=$4, minute=$5, timezone=$6,
+        enabled=1, next_run=$7 WHERE id=$8`, [channel, role, schedule.weekday, schedule.hour, schedule.minute, schedule.timezone, next, id]);
+      return store.guild(id);
     });
   }
 
-  pause(id: string): void {
-    this.db.query('UPDATE guilds SET enabled=0 WHERE id=?').run(id);
+  async pause(id: string): Promise<void> {
+    await this.db.query('UPDATE aotw.guilds SET enabled=0 WHERE id=$1', [id]);
   }
 
-  addAlbum(guildId: string, userId: string, title: string, artist: string): Album {
+  async addAlbum(guildId: string, userId: string, title: string, artist: string): Promise<Album> {
     title = cleanName(title); artist = cleanName(artist);
     validateNames(title, artist);
-    return this.transaction(() => {
-      const guild = this.guild(guildId);
-      const albums = this.albums(guildId, userId);
+    return this.locked(guildId, async (store, guild) => {
+      const albums = await store.albums(guildId, userId);
       if (albums.length >= 5) throw new UserError('You already have 5 albums queued. Remove one first.');
       if (albums.some(a => a.title.toLowerCase() === title.toLowerCase() && a.artist.toLowerCase() === artist.toLowerCase())) {
         throw new UserError('That album is already in your queue.');
       }
-      this.db.query('INSERT OR IGNORE INTO participants(guild_id,user_id,last_round) VALUES (?,?,?)')
-        .run(guildId, userId, guild.round - 1);
-      const result = this.db.query('INSERT INTO albums(guild_id,user_id,title,artist,title_key,artist_key) VALUES (?,?,?,?,?,?)')
-        .run(guildId, userId, title, artist, title.toLowerCase(), artist.toLowerCase());
-      return { id: Number(result.lastInsertRowid), guild_id: guildId, user_id: userId, title, artist };
+      await store.db.query('INSERT INTO aotw.participants(guild_id,user_id,last_round) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+        [guildId, userId, guild.round - 1]);
+      const [row] = await store.db.query<{ id: number }>(`INSERT INTO aotw.albums(guild_id,user_id,title,artist,title_key,artist_key)
+        VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`, [guildId, userId, title, artist, title.toLowerCase(), artist.toLowerCase()]);
+      return { id: row!.id, guild_id: guildId, user_id: userId, title, artist };
     });
   }
 
-  albums(guildId: string, userId: string): Album[] {
-    return this.db.query('SELECT * FROM albums WHERE guild_id=? AND user_id=? ORDER BY id').all(guildId, userId) as unknown as Album[];
+  albums(guildId: string, userId: string): Promise<Album[]> {
+    return this.db.query<Album>('SELECT * FROM aotw.albums WHERE guild_id=$1 AND user_id=$2 ORDER BY id', [guildId, userId]);
   }
 
-  searchAlbums(guildId: string, userId: string, command: 'rename' | 'remove' | 'rate' | 'ratings' | 'edit' | 'delete-history', admin: boolean, query: string) {
+  async searchAlbums(guildId: string, userId: string, command: 'rename' | 'remove' | 'rate' | 'ratings' | 'edit' | 'delete-history', admin: boolean, query: string) {
     const terms = cleanName(query).toLowerCase().split(' ').filter(Boolean);
-    // Use a fresh statement: autocomplete stops early, so its iterator may not be exhausted.
-    const statement = this.db.prepare(`
-      SELECT id,title,artist,user_id,'queue' AS kind,NULL AS scheduled_at FROM albums
-        WHERE guild_id=? AND ? IN ('rename','remove') AND (user_id=? OR (?='rename' AND ?))
+    const rows = await this.db.query<{ id: number; title: string; artist: string; user_id: string; kind: 'queue' | 'pick'; scheduled_at: number | null }>(`
+      SELECT id,title,artist,user_id,'queue' AS kind,NULL::bigint AS scheduled_at FROM aotw.albums
+        WHERE guild_id=$1 AND $2::text IN ('rename','remove') AND (user_id=$3 OR ($2='rename' AND $4::boolean))
       UNION ALL
-      SELECT p.id,p.title,p.artist,p.user_id,'pick' AS kind,p.scheduled_at FROM picks p
-        WHERE p.guild_id=? AND p.status='sent' AND ? IN ('rate','ratings','edit','delete-history')
-          AND (? NOT IN ('edit','delete-history') OR ?)
-          AND (? NOT IN ('ratings','delete-history') OR ${revealed})
-          AND (?!='delete-history' OR p.id!=COALESCE((SELECT id FROM picks WHERE guild_id=p.guild_id AND is_history=0 AND status='sent' ORDER BY id DESC LIMIT 1),-1))
+      SELECT p.id,p.title,p.artist,p.user_id,'pick' AS kind,p.scheduled_at FROM aotw.picks p
+        WHERE p.guild_id=$1 AND p.status='sent' AND $2 IN ('rate','ratings','edit','delete-history')
+          AND ($2 NOT IN ('edit','delete-history') OR $4)
+          AND ($2!='delete-history' OR p.id!=COALESCE((SELECT id FROM aotw.picks WHERE guild_id=p.guild_id AND is_history=0 AND status='sent' ORDER BY id DESC LIMIT 1),-1))
       ORDER BY kind DESC,id DESC
-    `);
-    const matches: { id: number; title: string; artist: string; user_id: string; kind: 'queue' | 'pick'; scheduled_at: number | null }[] = [];
-    try {
-      for (const row of statement.iterate(guildId, command, userId, command, Number(admin), guildId, command, command, Number(admin), command, command)) {
-        const album = row as unknown as typeof matches[number];
-        const name = cleanName(`${album.title} ${album.artist}`).toLowerCase();
-        if (terms.every(term => name.includes(term))) matches.push(album);
-        if (matches.length === 25) break;
-      }
-    } finally { statement.finalize(); }
+    `, [guildId, command, userId, admin]);
+    const matches: typeof rows = [];
+    for (const album of rows) {
+      const name = cleanName(`${album.title} ${album.artist}`).toLowerCase();
+      if (terms.every(term => name.includes(term))) matches.push(album);
+      if (matches.length === 25) break;
+    }
     return matches;
   }
 
-  removeAlbum(guildId: string, userId: string, id: number): boolean {
-    return this.db.query('DELETE FROM albums WHERE guild_id=? AND user_id=? AND id=?').run(guildId, userId, id).changes > 0;
+  async removeAlbum(guildId: string, userId: string, id: number): Promise<boolean> {
+    return this.locked(guildId, async store => (await store.db.query('DELETE FROM aotw.albums WHERE guild_id=$1 AND user_id=$2 AND id=$3::bigint RETURNING id',
+      [guildId, userId, id])).length > 0);
   }
 
-  rename(guildId: string, userId: string, admin: boolean, entry: 'queue' | 'pick', id: number, title: string, artist?: string): Album {
+  async rename(guildId: string, userId: string, admin: boolean, entry: 'queue' | 'pick', id: number, title: string, artist?: string): Promise<Album> {
     if (!Number.isSafeInteger(id) || id < 1 || entry !== 'queue') throw new UserError('Select a queued album. Only admins can edit picked albums with /aotw admin edit.');
-    return this.transaction(() => {
-      const album = this.db.query('SELECT * FROM albums WHERE guild_id=? AND id=?').get(guildId, id) as unknown as Album | null;
+    return this.locked(guildId, async store => {
+      const album = await store.one<Album>('SELECT * FROM aotw.albums WHERE guild_id=$1 AND id=$2::bigint', [guildId, id]);
       if (!album) throw new UserError('That entry was not found in this server. Check /aotw queue list or /aotw history.');
       if (!admin && album.user_id !== userId) throw new UserError('Only the submitter or someone with Manage Server permission can rename this entry.');
       title = cleanName(title);
       artist = artist === undefined ? album.artist : cleanName(artist);
       validateNames(title, artist);
-      if (this.albums(guildId, album.user_id).some(a => a.id !== id && a.title.toLowerCase() === title.toLowerCase() && a.artist.toLowerCase() === artist!.toLowerCase())) {
+      if ((await store.albums(guildId, album.user_id)).some(a => a.id !== id && a.title.toLowerCase() === title.toLowerCase() && a.artist.toLowerCase() === artist!.toLowerCase())) {
         throw new UserError('That album is already in this user’s queue.');
       }
-      this.db.query('UPDATE albums SET title=?,artist=?,title_key=?,artist_key=? WHERE guild_id=? AND id=?')
-        .run(title, artist, title.toLowerCase(), artist.toLowerCase(), guildId, id);
+      await store.db.query('UPDATE aotw.albums SET title=$1,artist=$2,title_key=$3,artist_key=$4 WHERE guild_id=$5 AND id=$6',
+        [title, artist, title.toLowerCase(), artist.toLowerCase(), guildId, id]);
       return { ...album, title, artist };
     });
   }
 
-  removeMember(guildId: string, userId: string): void {
+  async removeMember(guildId: string, userId: string): Promise<void> {
     // Keep round participation: leaving/rejoining must not grant another turn.
-    this.db.query('DELETE FROM albums WHERE guild_id=? AND user_id=?').run(guildId, userId);
+    await this.locked(guildId, store => store.db.query('DELETE FROM aotw.albums WHERE guild_id=$1 AND user_id=$2', [guildId, userId]));
   }
 
-  queuedUsers(guildId: string): string[] {
-    return (this.db.query('SELECT DISTINCT user_id FROM albums WHERE guild_id=?').all(guildId) as { user_id: string }[]).map(r => r.user_id);
+  async queuedUsers(guildId: string): Promise<string[]> {
+    return (await this.db.query<{ user_id: string }>('SELECT DISTINCT user_id FROM aotw.albums WHERE guild_id=$1', [guildId])).map(r => r.user_id);
   }
 
-  enabledGuilds(): Guild[] {
-    return this.db.query('SELECT * FROM guilds WHERE enabled=1').all() as unknown as Guild[];
+  enabledGuilds(): Promise<Guild[]> {
+    return this.db.query<Guild>('SELECT * FROM aotw.guilds WHERE enabled=1');
   }
 
-  pending(guildId: string): Pick | undefined {
-    return (this.db.query("SELECT * FROM picks WHERE guild_id=? AND status='pending'").get(guildId) as unknown as Pick | null) ?? undefined;
+  pending(guildId: string): Promise<Pick | undefined> {
+    return this.one<Pick>("SELECT * FROM aotw.picks WHERE guild_id=$1 AND status='pending'", [guildId]);
   }
 
-  history(guildId: string, limit = 10, offset = 0): RatedPick[] {
-    return this.db.query(`SELECT p.*, ${revealed} AS ratings_revealed, AVG(r.score) AS average, COUNT(r.user_id) AS rating_count
-      FROM picks p LEFT JOIN ratings r ON r.pick_id=p.id WHERE p.guild_id=? AND p.status='sent'
-      GROUP BY p.id ORDER BY p.scheduled_at DESC,p.id DESC LIMIT ? OFFSET ?`).all(guildId, limit, offset) as unknown as RatedPick[];
+  history(guildId: string, limit = 10, offset = 0): Promise<RatedPick[]> {
+    return this.db.query<RatedPick>(`SELECT ${rated}
+      FROM aotw.picks p LEFT JOIN aotw.ratings r ON r.pick_id=p.id WHERE p.guild_id=$1 AND p.status='sent'
+      GROUP BY p.id ORDER BY p.scheduled_at DESC,p.id DESC LIMIT $2 OFFSET $3`, [guildId, limit, offset]);
   }
 
-  leaderboard(guildId: string, limit = 5, offset = 0): RatedPick[] {
-    return this.db.query(`SELECT p.*, 1 AS ratings_revealed, AVG(r.score) AS average, COUNT(r.user_id) AS rating_count
-      FROM picks p JOIN ratings r ON r.pick_id=p.id WHERE p.guild_id=? AND p.status='sent' AND ${revealed}
-      GROUP BY p.id ORDER BY average DESC, rating_count DESC, p.id DESC LIMIT ? OFFSET ?`)
-      .all(guildId, limit, offset) as unknown as RatedPick[];
+  leaderboard(guildId: string, limit = 5, offset = 0): Promise<RatedPick[]> {
+    return this.db.query<RatedPick>(`SELECT ${rated}
+      FROM aotw.picks p JOIN aotw.ratings r ON r.pick_id=p.id WHERE p.guild_id=$1 AND p.status='sent'
+      GROUP BY p.id ORDER BY average DESC, rating_count DESC, p.id DESC LIMIT $2 OFFSET $3`, [guildId, limit, offset]);
   }
 
-  leaderboardCount(guildId: string): number {
-    return (this.db.query(`SELECT COUNT(*) AS count FROM picks p WHERE p.guild_id=? AND p.status='sent'
-      AND ${revealed} AND EXISTS (SELECT 1 FROM ratings r WHERE r.pick_id=p.id)`).get(guildId) as { count: number }).count;
+  async leaderboardCount(guildId: string): Promise<number> {
+    return (await this.one<{ count: number }>(`SELECT COUNT(*)::int AS count FROM aotw.picks p WHERE p.guild_id=$1 AND p.status='sent'
+      AND EXISTS (SELECT 1 FROM aotw.ratings r WHERE r.pick_id=p.id)`, [guildId]))!.count;
   }
 
-  private ratedPick(guildId: string, id: number): RatedPick | undefined {
-    return (this.db.query(`SELECT p.*, ${revealed} AS ratings_revealed, AVG(r.score) AS average, COUNT(r.user_id) AS rating_count
-      FROM picks p LEFT JOIN ratings r ON r.pick_id=p.id WHERE p.guild_id=? AND p.id=? AND p.status='sent'
-      GROUP BY p.id`).get(guildId, id) as unknown as RatedPick | null) ?? undefined;
+  private ratedPick(guildId: string, id: number): Promise<RatedPick | undefined> {
+    return this.one<RatedPick>(`SELECT ${rated}
+      FROM aotw.picks p LEFT JOIN aotw.ratings r ON r.pick_id=p.id WHERE p.guild_id=$1 AND p.id=$2::bigint AND p.status='sent'
+      GROUP BY p.id`, [guildId, id]);
   }
 
-  ratings(guildId: string, id: number, limit = 20, offset = 0) {
-    const pick = this.ratedPick(guildId, id);
+  async ratings(guildId: string, id: number, limit = 20, offset = 0) {
+    const pick = await this.ratedPick(guildId, id);
     if (!pick) throw new UserError('That pick is not in this server’s announced history.');
-    if (!pick.ratings_revealed) throw new UserError('Ratings are hidden until the next album is picked.');
-    const ratings = this.db.query('SELECT user_id,score FROM ratings WHERE pick_id=? ORDER BY score DESC,user_id LIMIT ? OFFSET ?')
-      .all(id, limit, offset) as { user_id: string; score: number }[];
+    const ratings = await this.db.query<{ user_id: string; score: number }>(`SELECT user_id,score FROM aotw.ratings WHERE pick_id=$1
+      ORDER BY score DESC,user_id COLLATE "C" LIMIT $2 OFFSET $3`, [id, limit, offset]);
     return { pick, ratings };
   }
 
-  rate(guildId: string, userId: string, score: number, pickId?: number): RatedPick {
+  async rate(guildId: string, userId: string, score: number, pickId?: number): Promise<RatedPick> {
     if (!Number.isFinite(score) || score < 0 || score > 10) throw new UserError('Choose a rating from 0 to 10.');
     if (pickId !== undefined && (!Number.isSafeInteger(pickId) || pickId < 1)) throw new UserError('Select a picked album from the suggested matches.');
-    return this.transaction(() => {
-      if (pickId === undefined && this.pending(guildId)) throw new UserError('An album announcement is pending. Please rate it after delivery finishes, or select a previous album.');
-      const current = pickId === undefined ? this.current(guildId) : this.ratedPick(guildId, pickId);
+    return this.db.transaction(async db => {
+      // A shared lock keeps a rating out of a draw's frozen summary without blocking other ratings.
+      await db.query('SELECT 1 FROM aotw.guilds WHERE id=$1 FOR SHARE', [guildId]);
+      const store = new Store(db);
+      if (pickId === undefined && await store.pending(guildId)) throw new UserError('An album announcement is pending. Please rate it after delivery finishes, or select a previous album.');
+      const current = pickId === undefined ? await store.current(guildId) : await store.ratedPick(guildId, pickId);
       if (!current) throw new UserError(pickId === undefined ? 'There is no active album to rate yet.' : 'That pick is not in this server’s announced history. Search again with the album option.');
-      this.db.query(`INSERT INTO ratings(pick_id,user_id,score) VALUES (?,?,?)
-        ON CONFLICT(pick_id,user_id) DO UPDATE SET score=excluded.score`).run(current.id, userId, score);
-      return this.ratedPick(guildId, current.id)!;
+      await db.query(`INSERT INTO aotw.ratings(pick_id,user_id,score) VALUES ($1,$2,$3)
+        ON CONFLICT(pick_id,user_id) DO UPDATE SET score=excluded.score`, [current.id, userId, score]);
+      return (await store.ratedPick(guildId, current.id))!;
     });
   }
 
-  historyCount(guildId: string): number {
-    return (this.db.query("SELECT COUNT(*) AS count FROM picks WHERE guild_id=? AND status='sent'").get(guildId) as { count: number }).count;
+  async historyCount(guildId: string): Promise<number> {
+    return (await this.one<{ count: number }>("SELECT COUNT(*)::int AS count FROM aotw.picks WHERE guild_id=$1 AND status='sent'", [guildId]))!.count;
   }
 
-  current(guildId: string): RatedPick | undefined {
-    const row = this.db.query("SELECT id FROM picks WHERE guild_id=? AND is_history=0 AND status='sent' ORDER BY id DESC LIMIT 1").get(guildId) as { id: number } | null;
+  async current(guildId: string): Promise<RatedPick | undefined> {
+    const row = await this.one<{ id: number }>("SELECT id FROM aotw.picks WHERE guild_id=$1 AND is_history=0 AND status='sent' ORDER BY id DESC LIMIT 1", [guildId]);
     return row ? this.ratedPick(guildId, row.id) : undefined;
   }
 
-  private requireIdle(guildId: string): void {
-    if (this.pending(guildId)) throw new UserError('An announcement is pending. Wait for delivery to finish before changing history or rounds.');
+  private async requireIdle(guildId: string): Promise<void> {
+    if (await this.pending(guildId)) throw new UserError('An announcement is pending. Wait for delivery to finish before changing history or rounds.');
   }
 
   private validatePeriod(start: number, end: number | null): void {
@@ -316,152 +261,149 @@ export class Store {
     }
   }
 
-  private requireUniqueStart(guildId: string, start: number, except = -1): void {
-    if (this.db.query('SELECT 1 FROM picks WHERE guild_id=? AND scheduled_at=? AND id!=?').get(guildId, start, except)) {
+  private async requireUniqueStart(guildId: string, start: number, except = -1): Promise<void> {
+    if (await this.one('SELECT 1 FROM aotw.picks WHERE guild_id=$1 AND scheduled_at=$2 AND id!=$3::bigint', [guildId, start, except])) {
       throw new UserError('Another album already has that start time. Choose a different time.');
     }
   }
 
-  addHistory(guildId: string, userId: string, title: string, artist: string, start: number, end: number): RatedPick {
+  async addHistory(guildId: string, userId: string, title: string, artist: string, start: number, end: number): Promise<RatedPick> {
     title = cleanName(title); artist = cleanName(artist);
     validateNames(title, artist);
     this.validatePeriod(start, end);
-    return this.transaction(() => {
-      this.requireIdle(guildId);
-      this.guild(guildId);
-      this.requireUniqueStart(guildId, start);
-      const result = this.db.query(`INSERT INTO picks(guild_id,user_id,title,artist,round,scheduled_at,ended_at,is_history,status,nonce)
-        VALUES (?,?,?,?,0,?,?,1,'sent',?)`).run(guildId, userId, title, artist, start, end, randomUUID());
-      return this.ratedPick(guildId, Number(result.lastInsertRowid))!;
+    return this.locked(guildId, async store => {
+      await store.requireIdle(guildId);
+      await store.requireUniqueStart(guildId, start);
+      const [row] = await store.db.query<{ id: number }>(`INSERT INTO aotw.picks(guild_id,user_id,title,artist,round,scheduled_at,ended_at,is_history,status,nonce)
+        VALUES ($1,$2,$3,$4,0,$5,$6,1,'sent',$7) RETURNING id`, [guildId, userId, title, artist, start, end, randomUUID()]);
+      return (await store.ratedPick(guildId, row!.id))!;
     });
   }
 
-  editPick(guildId: string, id: number, changes: { title?: string; artist?: string; start?: number; end?: number; user?: string }): RatedPick {
-    return this.transaction(() => {
-      this.requireIdle(guildId);
-      const pick = this.ratedPick(guildId, id);
+  async editPick(guildId: string, id: number, changes: { title?: string; artist?: string; start?: number; end?: number; user?: string }): Promise<RatedPick> {
+    return this.locked(guildId, async store => {
+      await store.requireIdle(guildId);
+      const pick = await store.ratedPick(guildId, id);
       if (!pick) throw new UserError('That album was not found in this server. Search again.');
       if (Object.values(changes).every(value => value === undefined)) throw new UserError('Choose at least one field to change.');
-      if (this.current(guildId)?.id === id && changes.end !== undefined) throw new UserError('The active album ends when the next album is picked.');
+      if ((await store.current(guildId))?.id === id && changes.end !== undefined) throw new UserError('The active album ends when the next album is picked.');
       const title = cleanName(changes.title ?? pick.title);
       const artist = cleanName(changes.artist ?? pick.artist);
       const start = changes.start ?? pick.scheduled_at;
       const end = changes.end ?? pick.ended_at;
       validateNames(title, artist);
-      this.validatePeriod(start, end);
-      this.requireUniqueStart(guildId, start, id);
-      this.db.query('UPDATE picks SET title=?,artist=?,scheduled_at=?,ended_at=?,user_id=? WHERE guild_id=? AND id=?')
-        .run(title, artist, start, end, changes.user ?? pick.user_id, guildId, id);
-      return this.ratedPick(guildId, id)!;
+      store.validatePeriod(start, end);
+      await store.requireUniqueStart(guildId, start, id);
+      await store.db.query('UPDATE aotw.picks SET title=$1,artist=$2,scheduled_at=$3,ended_at=$4,user_id=$5 WHERE guild_id=$6 AND id=$7',
+        [title, artist, start, end, changes.user ?? pick.user_id, guildId, id]);
+      return (await store.ratedPick(guildId, id))!;
     });
   }
 
-  deleteHistory(guildId: string, id: number): RatedPick {
-    return this.transaction(() => {
-      this.requireIdle(guildId);
-      const pick = this.ratedPick(guildId, id);
+  async deleteHistory(guildId: string, id: number): Promise<RatedPick> {
+    return this.locked(guildId, async store => {
+      await store.requireIdle(guildId);
+      const pick = await store.ratedPick(guildId, id);
       if (!pick) throw new UserError('That album was not found in this server. Search again.');
-      if (this.current(guildId)?.id === id) throw new UserError('The active album cannot be deleted from history.');
-      this.db.query('DELETE FROM picks WHERE guild_id=? AND id=?').run(guildId, id);
+      if ((await store.current(guildId))?.id === id) throw new UserError('The active album cannot be deleted from history.');
+      await store.db.query('DELETE FROM aotw.picks WHERE guild_id=$1 AND id=$2', [guildId, id]);
       return pick;
     });
   }
 
-  participantCount(guildId: string): number {
-    return (this.db.query('SELECT COUNT(*) AS count FROM participants WHERE guild_id=?').get(guildId) as { count: number }).count;
+  async participantCount(guildId: string): Promise<number> {
+    return (await this.one<{ count: number }>('SELECT COUNT(*)::int AS count FROM aotw.participants WHERE guild_id=$1', [guildId]))!.count;
   }
 
   participantRounds(guildId: string, limit = 10, offset = 0) {
-    return this.db.query(`SELECT p.user_id,p.last_round,COUNT(a.id) AS queued FROM participants p
-      LEFT JOIN albums a ON a.guild_id=p.guild_id AND a.user_id=p.user_id WHERE p.guild_id=?
-      GROUP BY p.user_id ORDER BY p.last_round,p.user_id LIMIT ? OFFSET ?`).all(guildId, limit, offset) as { user_id: string; last_round: number; queued: number }[];
+    return this.db.query<{ user_id: string; last_round: number; queued: number }>(`SELECT p.user_id,p.last_round,COUNT(a.id)::int AS queued FROM aotw.participants p
+      LEFT JOIN aotw.albums a ON a.guild_id=p.guild_id AND a.user_id=p.user_id WHERE p.guild_id=$1
+      GROUP BY p.guild_id,p.user_id ORDER BY p.last_round,p.user_id COLLATE "C" LIMIT $2 OFFSET $3`, [guildId, limit, offset]);
   }
 
-  setParticipantRound(guildId: string, userId: string, round: number): void {
-    this.transaction(() => {
-      this.requireIdle(guildId);
-      const current = this.guild(guildId).round;
+  async setParticipantRound(guildId: string, userId: string, round: number): Promise<void> {
+    await this.locked(guildId, async (store, guild) => {
+      await store.requireIdle(guildId);
+      const current = guild.round;
       if (!Number.isSafeInteger(round) || round < 0 || round > current) throw new UserError(`Choose a round from 0 to ${current}, the current server round.`);
-      this.db.query(`INSERT INTO participants(guild_id,user_id,last_round) VALUES (?,?,?)
-        ON CONFLICT(guild_id,user_id) DO UPDATE SET last_round=excluded.last_round`).run(guildId, userId, round);
+      await store.db.query(`INSERT INTO aotw.participants(guild_id,user_id,last_round) VALUES ($1,$2,$3)
+        ON CONFLICT(guild_id,user_id) DO UPDATE SET last_round=excluded.last_round`, [guildId, userId, round]);
     });
   }
 
-  markSent(id: number, messageId: string, channelId?: string): void {
-    this.db.query("UPDATE picks SET status='sent', message_id=?, message_channel_id=COALESCE(?,message_channel_id) WHERE id=?").run(messageId, channelId ?? null, id);
+  async markSent(id: number, messageId: string, channelId?: string): Promise<void> {
+    await this.db.query("UPDATE aotw.picks SET status='sent', message_id=$1, message_channel_id=COALESCE($2,message_channel_id) WHERE id=$3", [messageId, channelId ?? null, id]);
   }
 
-  markRerollNotice(id: number, messageId: string): void {
-    this.db.query('UPDATE picks SET reroll_notice_id=? WHERE id=?').run(messageId, id);
+  async markRerollNotice(id: number, messageId: string): Promise<void> {
+    await this.db.query('UPDATE aotw.picks SET reroll_notice_id=$1 WHERE id=$2', [messageId, id]);
   }
 
-  markSummaryPage(id: number, pagesSent: number): void {
-    this.db.query('UPDATE picks SET summary_pages_sent=? WHERE id=?').run(pagesSent, id);
+  async markSummaryPage(id: number, pagesSent: number): Promise<void> {
+    await this.db.query('UPDATE aotw.picks SET summary_pages_sent=$1 WHERE id=$2', [pagesSent, id]);
   }
 
-  reserveNow(guildId: string, now = Date.now(), choose: (size: number) => number = randomInt, rerolledBy?: string): Pick {
-    return this.transaction(() => {
-      const guild = this.guild(guildId);
+  async reserveNow(guildId: string, now = Date.now(), choose: (size: number) => number = randomInt, rerolledBy?: string): Promise<Pick> {
+    return this.locked(guildId, async (store, guild) => {
       if (!guild.enabled || !guild.channel_id || !guild.role_id) throw new UserError('Run /aotw admin setup to enable announcements first.');
-      if (this.pending(guildId)) throw new UserError('An announcement is awaiting delivery. Wait for it to finish before rerolling.');
-      const result = this.draw(guild, now, choose);
+      if (await store.pending(guildId)) throw new UserError('An announcement is awaiting delivery. Wait for it to finish before rerolling.');
+      const result = await store.draw(guild, now, choose);
       if (!result) throw new UserError('No albums are queued. Add one with /aotw queue add first.');
       if (rerolledBy) {
-        this.db.query('UPDATE picks SET rerolled_by=? WHERE id=?').run(rerolledBy, result.id);
+        await store.db.query('UPDATE aotw.picks SET rerolled_by=$1 WHERE id=$2', [rerolledBy, result.id]);
         result.rerolled_by = rerolledBy;
       }
       // A manual draw at/after a due slot satisfies it; avoid a second draw on the next tick.
       if (guild.next_run !== null && guild.next_run <= now) {
-        this.db.query('UPDATE guilds SET next_run=? WHERE id=?').run(nextRun(guild, now), guildId);
+        await store.db.query('UPDATE aotw.guilds SET next_run=$1 WHERE id=$2', [nextRun(guild, now), guildId]);
       }
       return result;
     });
   }
 
-  reserveDue(guildId: string, now: number, choose: (size: number) => number = randomInt): Pick | undefined {
-    return this.transaction(() => {
-      const guild = this.guild(guildId);
-      if (!guild.enabled || this.pending(guildId) || guild.next_run === null || guild.next_run > now) return undefined;
+  async reserveDue(guildId: string, now: number, choose: (size: number) => number = randomInt): Promise<Pick | undefined> {
+    return this.locked(guildId, async (store, guild) => {
+      if (!guild.enabled || await store.pending(guildId) || guild.next_run === null || guild.next_run > now) return undefined;
       // One catch-up after downtime, never a burst of historical announcements.
-      this.db.query('UPDATE guilds SET next_run=? WHERE id=?').run(nextRun(guild, now), guildId);
-      return this.draw(guild, guild.next_run, choose);
+      await store.db.query('UPDATE aotw.guilds SET next_run=$1 WHERE id=$2', [nextRun(guild, now), guildId]);
+      return store.draw(guild, guild.next_run, choose);
     });
   }
 
-  private draw(guild: Guild, scheduledAt: number, choose: (size: number) => number): Pick | undefined {
+  private async draw(guild: Guild, scheduledAt: number, choose: (size: number) => number): Promise<Pick | undefined> {
     const guildId = guild.id;
-    const participants = this.db.query(`SELECT p.user_id, p.last_round FROM participants p
-      WHERE p.guild_id=? AND EXISTS (SELECT 1 FROM albums a WHERE a.guild_id=p.guild_id AND a.user_id=p.user_id)
-      ORDER BY p.user_id`).all(guildId) as { user_id: string; last_round: number }[];
+    const participants = await this.db.query<{ user_id: string; last_round: number }>(`SELECT p.user_id, p.last_round FROM aotw.participants p
+      WHERE p.guild_id=$1 AND EXISTS (SELECT 1 FROM aotw.albums a WHERE a.guild_id=p.guild_id AND a.user_id=p.user_id)
+      ORDER BY p.user_id COLLATE "C"`, [guildId]);
     if (!participants.length) return undefined;
     let round = guild.round;
     let eligible = participants.filter(p => p.last_round < round);
     if (!eligible.length) {
       round++;
-      this.db.query('UPDATE guilds SET round=? WHERE id=?').run(round, guildId);
+      await this.db.query('UPDATE aotw.guilds SET round=$1 WHERE id=$2', [round, guildId]);
       eligible = participants;
     }
     const user = eligible[choose(eligible.length)];
     if (!user) throw new Error('Random selector returned an invalid user index.');
     // Each user's queue is first-in, first-out: their oldest submission is picked.
-    const album = this.albums(guildId, user.user_id)[0];
+    const album = (await this.albums(guildId, user.user_id))[0];
     if (!album) throw new Error('Selected user has no queued albums.');
-    this.db.query('UPDATE participants SET last_round=? WHERE guild_id=? AND user_id=?').run(round, guildId, user.user_id);
-    this.db.query('DELETE FROM albums WHERE id=?').run(album.id);
+    await this.db.query('UPDATE aotw.participants SET last_round=$1 WHERE guild_id=$2 AND user_id=$3', [round, guildId, user.user_id]);
+    await this.db.query('DELETE FROM aotw.albums WHERE id=$1', [album.id]);
     const nonce = randomUUID().replaceAll('-', '').slice(0, 24);
-    const previous = this.current(guildId);
+    const previous = await this.current(guildId);
     // Freeze the outgoing album's final ratings in the same transaction as the new draw.
     const summary: AlbumSummary | null = previous ? {
       title: previous.title, artist: previous.artist, user_id: previous.user_id,
       average: previous.average, rating_count: previous.rating_count,
-      ratings: this.db.query('SELECT user_id,score FROM ratings WHERE pick_id=? ORDER BY score DESC, user_id')
-        .all(previous.id) as { user_id: string; score: number }[],
+      ratings: await this.db.query<{ user_id: string; score: number }>('SELECT user_id,score FROM aotw.ratings WHERE pick_id=$1 ORDER BY score DESC, user_id COLLATE "C"',
+        [previous.id]),
     } : null;
     // Preserve the existing timestamp uniqueness constraint for draws in the same millisecond.
-    while (this.db.query('SELECT 1 FROM picks WHERE guild_id=? AND scheduled_at=?').get(guildId, scheduledAt)) scheduledAt++;
-    if (previous) this.db.query('UPDATE picks SET ended_at=? WHERE id=?').run(scheduledAt, previous.id);
-    this.db.query(`INSERT INTO picks(guild_id,user_id,title,artist,round,scheduled_at,nonce,summary_json)
-      VALUES (?,?,?,?,?,?,?,?)`).run(guildId, user.user_id, album.title, album.artist, round, scheduledAt, nonce, summary ? JSON.stringify(summary) : null);
+    while (await this.one('SELECT 1 FROM aotw.picks WHERE guild_id=$1 AND scheduled_at=$2', [guildId, scheduledAt])) scheduledAt++;
+    if (previous) await this.db.query('UPDATE aotw.picks SET ended_at=$1 WHERE id=$2', [scheduledAt, previous.id]);
+    await this.db.query(`INSERT INTO aotw.picks(guild_id,user_id,title,artist,round,scheduled_at,nonce,summary_json)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [guildId, user.user_id, album.title, album.artist, round, scheduledAt, nonce, summary ? JSON.stringify(summary) : null]);
     return this.pending(guildId);
   }
 }

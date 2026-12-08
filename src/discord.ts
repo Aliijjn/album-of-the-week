@@ -3,7 +3,7 @@ import { parseAlbum } from './autocomplete.js';
 import { helpReply } from './commands.js';
 import {
   Client, DiscordAPIError, EmbedBuilder, MessageFlags, PermissionFlagsBits,
-  type ChatInputCommandInteraction,
+  type ButtonInteraction, type ChatInputCommandInteraction,
 } from 'discord.js';
 import type { Delivery, Scheduler } from './scheduler.js';
 import { createHash } from 'node:crypto';
@@ -42,7 +42,7 @@ export function discordDelivery(client: Client): Delivery {
           allowedMentions: { parse: [], users: [], roles: [], repliedUser: false },
           nonce: `r${pick.nonce}`, enforceNonce: true,
         });
-        noticeSent?.(notice.id);
+        await noticeSent?.(notice.id);
       }
       if (pick.summary_json) {
         const summary = JSON.parse(pick.summary_json) as AlbumSummary;
@@ -57,7 +57,7 @@ export function discordDelivery(client: Client): Delivery {
             nonce: createHash('sha256').update(`${pick.nonce}:summary:${page}`).digest('hex').slice(0, 24),
             enforceNonce: true,
           });
-          summaryPageSent?.(page + 1);
+          await summaryPageSent?.(page + 1);
         }
       }
       const payload = {
@@ -71,6 +71,13 @@ export function discordDelivery(client: Client): Delivery {
       return message.id;
     },
   };
+}
+
+// The website shows these names and avatars instead of raw user IDs.
+export async function recordMember(interaction: ChatInputCommandInteraction | ButtonInteraction, store: Store): Promise<void> {
+  const member = interaction.member;
+  const name = (member && 'displayName' in member ? member.displayName : member?.nick) ?? interaction.user.displayName;
+  await store.upsertMember(interaction.user.id, name, interaction.user.displayAvatarURL());
 }
 
 export async function handleCommand(interaction: ChatInputCommandInteraction, store: Store, scheduler?: Pick<Scheduler, 'reroll' | 'isRunning'>): Promise<void> {
@@ -95,18 +102,18 @@ export async function handleCommand(interaction: ChatInputCommandInteraction, st
       throw new UserError('An announcement is being processed. Please try again shortly.');
     }
     if (group === 'admin' && sub === 'rounds') {
-      await interaction.editReply(roundsPage(store, guildId, userId));
+      await interaction.editReply(await roundsPage(store, guildId, userId));
       return;
     }
     if (group === 'admin' && sub === 'set-round') {
       const user = interaction.options.getUser('user', true);
       const round = interaction.options.getInteger('round', true);
-      store.setParticipantRound(guildId, user.id, round);
-      await respond(`Set <@${user.id}>'s last selected round to ${round}. Server round: ${store.guild(guildId).round}.`);
+      await store.setParticipantRound(guildId, user.id, round);
+      await respond(`Set <@${user.id}>'s last selected round to ${round}. Server round: ${(await store.guild(guildId)).round}.`);
       return;
     }
     if (group === 'admin' && sub === 'add-history') {
-      const album = store.addHistory(guildId, interaction.options.getUser('user', true).id,
+      const album = await store.addHistory(guildId, interaction.options.getUser('user', true).id,
         interaction.options.getString('title', true), interaction.options.getString('artist', true),
         parseHistoryTime(interaction.options.getString('start', true)), parseHistoryTime(interaction.options.getString('end', true)));
       await respond(`Added to history: ${albumText(album)}. The active album and rotation are unchanged.`);
@@ -115,12 +122,12 @@ export async function handleCommand(interaction: ChatInputCommandInteraction, st
     if (group === 'admin' && (sub === 'edit' || sub === 'delete-history')) {
       const { id } = parseAlbum(interaction.options.getString('album', true), 'pick');
       if (sub === 'delete-history') {
-        const album = store.deleteHistory(guildId, id);
+        const album = await store.deleteHistory(guildId, id);
         await respond(`Deleted from history: ${albumText(album)}, including its ratings. Previously sent Discord messages remain unchanged.`);
       } else {
         const start = interaction.options.getString('start');
         const end = interaction.options.getString('end');
-        const album = store.editPick(guildId, id, {
+        const album = await store.editPick(guildId, id, {
           title: interaction.options.getString('title') ?? undefined,
           artist: interaction.options.getString('artist') ?? undefined,
           user: interaction.options.getUser('user')?.id,
@@ -135,34 +142,34 @@ export async function handleCommand(interaction: ChatInputCommandInteraction, st
       await interaction.editReply(helpReply(userId));
     } else if (['add', 'list', 'remove'].includes(sub)) {
       if (sub === 'add') {
-        const album = store.addAlbum(guildId, userId, interaction.options.getString('title', true), interaction.options.getString('artist', true));
-        await respond(`Added: ${albumText(album)}. You have ${store.albums(guildId, userId).length}/5 albums queued.`);
+        const album = await store.addAlbum(guildId, userId, interaction.options.getString('title', true), interaction.options.getString('artist', true));
+        await respond(`Added: ${albumText(album)}. You have ${(await store.albums(guildId, userId)).length}/5 albums queued.`);
       } else if (sub === 'list') {
-        const albums = store.albums(guildId, userId);
+        const albums = await store.albums(guildId, userId);
         // Embeds accommodate five maximum-length album + artist names safely.
         await interaction.editReply({
           embeds: [new EmbedBuilder().setTitle(`Your queue (${albums.length}/5)`)
             .setDescription(albums.map(a => albumText(a)).join('\n') || 'Your queue is empty. Use /aotw queue add.')], allowedMentions: { parse: [] }
         });
       } else if (sub === 'remove') {
-        const removed = store.removeAlbum(guildId, userId, parseAlbum(interaction.options.getString('album', true), 'queue').id);
+        const removed = await store.removeAlbum(guildId, userId, parseAlbum(interaction.options.getString('album', true), 'queue').id);
         await respond(removed ? 'Album removed from your queue.' : 'That album is not in your queue. Search again with /aotw queue remove.');
       }
     } else if (sub === 'timezone') {
       const timezone = interaction.options.getString('timezone');
-      store.setUserTimezone(userId, timezone);
+      await store.setUserTimezone(userId, timezone);
       await respond(timezone ? `Album picker times will use ${timezone}.` : 'Album picker times will use each server’s configured timezone.');
     } else if (sub === 'rename') {
       const { kind: entry, id } = parseAlbum(interaction.options.getString('album', true), 'queue');
-      const album = store.rename(guildId, userId, interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ?? false,
+      const album = await store.rename(guildId, userId, interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ?? false,
         entry, id, interaction.options.getString('title', true), interaction.options.getString('artist') ?? undefined);
       await respond(`Renamed: ${albumText(album)}.`);
     } else if (sub === 'ratings') {
-      await interaction.editReply(ratingsPage(store, guildId, userId, parseAlbum(interaction.options.getString('album', true), 'pick').id));
+      await interaction.editReply(await ratingsPage(store, guildId, userId, parseAlbum(interaction.options.getString('album', true), 'pick').id));
     } else if (sub === 'rate') {
       const score = interaction.options.getNumber('score', true);
       const selected = interaction.options.getString('album');
-      const pick = store.rate(guildId, userId, score, selected === null ? undefined : parseAlbum(selected, 'pick').id);
+      const pick = await store.rate(guildId, userId, score, selected === null ? undefined : parseAlbum(selected, 'pick').id);
       await respond(`Your rating for ${albumText(pick)} is ${score}/10. ${ratingText(pick)}.`);
     } else if (['setup', 'pause', 'reroll'].includes(sub)) {
       if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) throw new UserError('You need Manage Server permission.');
@@ -171,11 +178,11 @@ export async function handleCommand(interaction: ChatInputCommandInteraction, st
         await scheduler.reroll(guildId, userId);
         await respond('A new album has been announced and added to history.');
       } else if (sub === 'pause') {
-        store.pause(guildId);
+        await store.pause(guildId);
         await respond('Weekly announcements are paused. Use /aotw admin setup to resume.');
       } else if (sub === 'setup') {
         const guild = interaction.guild ?? await interaction.client.guilds.fetch(guildId);
-        const old = store.guild(guildId);
+        const old = await store.guild(guildId);
         const channelId = interaction.options.getChannel('channel', true).id;
         const channel = await guild.channels.fetch(channelId);
         const roles = await guild.roles.fetch();
@@ -197,7 +204,7 @@ export async function handleCommand(interaction: ChatInputCommandInteraction, st
         try {
           // Settings must not move a multi-message delivery between channels mid-flight.
           if (scheduler?.isRunning()) throw new UserError('An announcement is being processed. Please try setup again shortly.');
-          configured = store.configure(guildId, channelId, role.id, {
+          configured = await store.configure(guildId, channelId, role.id, {
             weekday: interaction.options.getInteger('day') ?? old.weekday,
             hour: Number(time.slice(0, 2)), minute: Number(time.slice(3)),
             timezone: interaction.options.getString('timezone') ?? old.timezone,
@@ -210,16 +217,16 @@ export async function handleCommand(interaction: ChatInputCommandInteraction, st
       }
     } else if (interaction.commandName === 'aotw') {
       if (sub === 'status') {
-        const guild = store.guild(guildId);
+        const guild = await store.guild(guildId);
         const day = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][guild.weekday];
         const next = guild.enabled && guild.next_run ? `<t:${Math.floor(guild.next_run / 1000)}:F>` : 'Paused / not configured';
-        await respond(`Schedule: ${day} ${String(guild.hour).padStart(2, '0')}:${String(guild.minute).padStart(2, '0')} (${guild.timezone})\nNext: ${next}\nChannel: ${guild.channel_id ? `<#${guild.channel_id}>` : 'Not configured'}\nRole: ${guild.role_id ? `<@&${guild.role_id}>` : 'Not configured'}\nRound: ${guild.round}\nParticipants with albums: ${store.queuedUsers(guildId).length}\nAnnouncement awaiting delivery: ${store.pending(guildId) ? 'Yes' : 'No'}`);
+        await respond(`Schedule: ${day} ${String(guild.hour).padStart(2, '0')}:${String(guild.minute).padStart(2, '0')} (${guild.timezone})\nNext: ${next}\nChannel: ${guild.channel_id ? `<#${guild.channel_id}>` : 'Not configured'}\nRole: ${guild.role_id ? `<@&${guild.role_id}>` : 'Not configured'}\nRound: ${guild.round}\nParticipants with albums: ${(await store.queuedUsers(guildId)).length}\nAnnouncement awaiting delivery: ${await store.pending(guildId) ? 'Yes' : 'No'}`);
       } else {
         if (sub === 'history' || sub === 'leaderboard') {
           const page = sub === 'history' ? interaction.options.getInteger('page') ?? 1 : 1;
-          await interaction.editReply(albumPage(store, guildId, userId, sub, page));
+          await interaction.editReply(await albumPage(store, guildId, userId, sub, page));
         } else {
-          const current = store.current(guildId);
+          const current = await store.current(guildId);
           await interaction.editReply({
             embeds: [new EmbedBuilder().setTitle('Current album of the week')
               .setDescription(current ? `${albumText(current)}\nSubmitted by <@${current.user_id}>\n${ratingText(current)}` : 'No albums announced yet.')], allowedMentions: { parse: [] }

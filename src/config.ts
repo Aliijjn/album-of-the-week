@@ -1,6 +1,6 @@
 export function requiredEnv(name: string): string {
   const value = process.env[name]?.trim();
-  if (!value) throw new Error(`Missing ${name}. Copy .env.example to .env and fill in your Discord credentials.`);
+  if (!value) throw new Error(`Missing ${name}. Copy .env.example to .env and fill in your Discord credentials and database URL.`);
   return value;
 }
 
