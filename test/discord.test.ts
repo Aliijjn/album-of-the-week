@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict';
-import { test, onTestFinished } from 'bun:test';
+import { test } from 'bun:test';
 import { Collection, PermissionsBitField, PermissionFlagsBits, type ChatInputCommandInteraction, type Client, type EmbedBuilder } from 'discord.js';
-import { discordDelivery, handleCommand } from '../src/discord.js';
-import { Store, type Guild, type Pick } from '../src/store.js';
+import { discordDelivery, handleCommand, recordMember } from '../src/discord.js';
+import type { Guild, Pick } from '../src/store.js';
+import { memoryStore } from './pglite.js';
 
 test('rate command forwards an optional album selection and reports the selected album', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  store.configure('guild', 'channel', 'role', undefined, 0);
+  const store = await memoryStore();
+  await store.configure('guild', 'channel', 'role', undefined, 0);
   const ids: number[] = [];
   for (const title of ['Old album', 'Current album']) {
-    store.addAlbum('guild', 'a', title, 'Artist');
-    const pick = store.reserveDue('guild', store.guild('guild').next_run!)!;
-    store.markSent(pick.id, 'message');
+    await store.addAlbum('guild', 'a', title, 'Artist');
+    const pick = (await store.reserveDue('guild', (await store.guild('guild')).next_run!))!;
+    await store.markSent(pick.id, 'message');
     ids.push(pick.id);
   }
   let id: number | null = ids[0]!;
@@ -25,19 +25,17 @@ test('rate command forwards an optional album selection and reports the selected
   } as unknown as ChatInputCommandInteraction;
   await handleCommand(interaction, store);
   assert.match(replies[0]!.content, /Old album/);
-  assert.equal(store.history('guild')[0]?.rating_count, 0);
+  assert.equal((await store.history('guild'))[0]?.rating_count, 0);
   id = null;
   await handleCommand(interaction, store);
   assert.match(replies[1]!.content, /Current album/);
-  assert.match(replies[1]!.content, /Ratings hidden/);
-  assert.doesNotMatch(replies[1]!.content, /8.00|1 rating/);
-  assert.equal(store.history('guild')[0]?.average, 8);
+  assert.match(replies[1]!.content, /8.00\/10 \(1 rating\)/);
+  assert.equal((await store.history('guild'))[0]?.average, 8);
 });
 
 test('setup cannot move an announcement while delivery is running', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  store.configure('guild', 'original-channel', 'role');
+  const store = await memoryStore();
+  await store.configure('guild', 'original-channel', 'role');
   const replies: { content: string }[] = [];
   const role = { id: 'role', name: 'album-of-the-week', mentionable: true };
   const interaction = {
@@ -57,12 +55,11 @@ test('setup cannot move an announcement while delivery is running', async () => 
   } as unknown as ChatInputCommandInteraction;
   await handleCommand(interaction, store, { isRunning: () => true, reroll: async () => {} });
   assert.match(replies[0]!.content, /being processed/);
-  assert.equal(store.guild('guild').channel_id, 'original-channel');
+  assert.equal((await store.guild('guild')).channel_id, 'original-channel');
 });
 
 test('outdated subcommands are rejected instead of silently showing the current album', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
+  const store = await memoryStore();
   const replies: { content: string }[] = [];
   const interaction = {
     inGuild: () => true, deferReply: async () => {},
@@ -75,18 +72,17 @@ test('outdated subcommands are rejected instead of silently showing the current 
 });
 
 test('history pages reach older picks, exclude other servers and pending picks, and handle invalid pages', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  store.configure('guild', 'channel', 'role', undefined, 0);
+  const store = await memoryStore();
+  await store.configure('guild', 'channel', 'role', undefined, 0);
   for (let i = 1; i <= 8; i++) {
-    store.addAlbum('guild', 'alice', `Album ${i}`, 'Artist');
-    const pick = store.reserveDue('guild', store.guild('guild').next_run!, () => 0)!;
-    if (i <= 7) store.markSent(pick.id, `message-${i}`);
+    await store.addAlbum('guild', 'alice', `Album ${i}`, 'Artist');
+    const pick = (await store.reserveDue('guild', (await store.guild('guild')).next_run!, () => 0))!;
+    if (i <= 7) await store.markSent(pick.id, `message-${i}`);
   }
-  store.configure('other', 'channel', 'role', undefined, 0);
-  store.addAlbum('other', 'bob', 'Other server', 'Artist');
-  const other = store.reserveDue('other', store.guild('other').next_run!)!;
-  store.markSent(other.id, 'other-message');
+  await store.configure('other', 'channel', 'role', undefined, 0);
+  await store.addAlbum('other', 'bob', 'Other server', 'Artist');
+  const other = (await store.reserveDue('other', (await store.guild('other')).next_run!))!;
+  await store.markSent(other.id, 'other-message');
   let page: number | null = null;
   const replies: { content?: string; embeds?: EmbedBuilder[] }[] = [];
   const interaction = {
@@ -117,9 +113,8 @@ test('history pages reach older picks, exclude other servers and pending picks, 
 });
 
 test('runtime permission checks reject admin commands even if command visibility is overridden', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  store.configure('guild', 'channel', 'role');
+  const store = await memoryStore();
+  await store.configure('guild', 'channel', 'role');
   const replies: { content: string }[] = [];
   const interaction = {
     inGuild: () => true,
@@ -131,7 +126,7 @@ test('runtime permission checks reject admin commands even if command visibility
   } as unknown as ChatInputCommandInteraction;
   await handleCommand(interaction, store);
   assert.match(replies[0]!.content, /Manage Server/);
-  assert.equal(store.guild('guild').enabled, 1);
+  assert.equal((await store.guild('guild')).enabled, 1);
   interaction.options.getSubcommand = () => 'reroll';
   let rerolled = false;
   await handleCommand(interaction, store, { isRunning: () => false, reroll: async () => { rerolled = true; } });
@@ -170,11 +165,10 @@ test('announcements allow only the configured role ping and reuse the saved nonc
 });
 
 test('reroll notice precedes the album and is not repeated after an album send failure', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  store.configure('guild', 'channel', 'role');
-  store.addAlbum('guild', 'submitter', 'Album', 'Artist');
-  const pick = store.reserveNow('guild', Date.now(), undefined, 'admin');
+  const store = await memoryStore();
+  await store.configure('guild', 'channel', 'role');
+  await store.addAlbum('guild', 'submitter', 'Album', 'Artist');
+  const pick = await store.reserveNow('guild', Date.now(), undefined, 'admin');
   const messages: Record<string, unknown>[] = [];
   let failAlbum = true;
   const channel = {
@@ -190,16 +184,29 @@ test('reroll notice precedes the album and is not repeated after an album send f
     },
   };
   const delivery = discordDelivery({ channels: { fetch: async () => channel } } as unknown as Client);
-  await assert.rejects(delivery.send(store.guild('guild'), pick, id => store.markRerollNotice(pick.id, id)), /Offline/);
+  await assert.rejects(delivery.send(await store.guild('guild'), pick, id => store.markRerollNotice(pick.id, id)), /Offline/);
   assert.equal(messages[0]!.content, '<@admin> rerolled...');
   assert.deepEqual(messages[0]!.allowedMentions, { parse: [], users: [], roles: [], repliedUser: false });
   assert.ok(messages[1]!.embeds);
   assert.notEqual(messages[0]!.nonce, messages[1]!.nonce);
-  const pending = store.pending('guild')!;
+  const pending = (await store.pending('guild'))!;
   assert.equal(pending.rerolled_by, 'admin');
   assert.equal(pending.reroll_notice_id, 'notice-message');
   failAlbum = false;
-  await delivery.send(store.guild('guild'), pending);
+  await delivery.send(await store.guild('guild'), pending);
   assert.equal(messages.length, 3);
   assert.ok(messages[2]!.embeds);
+});
+
+test('members are recorded with their server display name, falling back to their Discord name', async () => {
+  const store = await memoryStore();
+  const user = { id: 'u', displayName: 'Global name', displayAvatarURL: () => 'https://cdn.example/u.png' };
+  const names = async (member: unknown) => {
+    await recordMember({ user, member } as unknown as ChatInputCommandInteraction, store);
+    return (await store.db.query<{ name: string; avatar_url: string }>('SELECT name,avatar_url FROM aotw.members WHERE user_id=$1', ['u']))[0];
+  };
+  assert.deepEqual(await names({ displayName: 'Cached nick' }), { name: 'Cached nick', avatar_url: 'https://cdn.example/u.png' });
+  assert.equal((await names({ nick: 'API nick' }))?.name, 'API nick');
+  assert.equal((await names({ nick: null }))?.name, 'Global name');
+  assert.equal((await names(null))?.name, 'Global name');
 });

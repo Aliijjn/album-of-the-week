@@ -32,10 +32,10 @@ export async function handleAutocomplete(interaction: AutocompleteInteraction, s
     await interaction.respond([]);
     return;
   }
-  const albums = store.searchAlbums(interaction.guildId, interaction.user.id,
+  const albums = await store.searchAlbums(interaction.guildId, interaction.user.id,
     command as 'rename' | 'remove' | 'rate' | 'ratings' | 'edit' | 'delete-history',
     interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ?? false, String(focused.value));
-  const timezone = store.userTimezone(interaction.user.id) ?? store.guild(interaction.guildId).timezone;
+  const timezone = await store.userTimezone(interaction.user.id) ?? (await store.guild(interaction.guildId)).timezone;
   const times = albums.map(album => album.kind === 'pick' ? pickedTime(album.scheduled_at!, timezone, interaction.locale) : '');
   const occurrences = new Map<string, number>();
   await interaction.respond(albums.map((album, index) => {

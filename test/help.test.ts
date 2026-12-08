@@ -1,12 +1,12 @@
 import { handlePageButton } from '../src/pages.js';
 import assert from 'node:assert/strict';
-import { test, onTestFinished } from 'bun:test';
+import { test } from 'bun:test';
 import { MessageFlags, type ButtonInteraction, type ChatInputCommandInteraction } from 'discord.js';
 import { helpReply, commandHelpFields } from '../src/commands.js';
 import { handleCommand } from '../src/discord.js';
-import { Store } from '../src/store.js';
+import { memoryStore } from './pglite.js';
 
-test('help sections cover every command with compact usage and stay within Discord limits', () => {
+test('help sections cover every command with compact usage and stay within Discord limits', async () => {
   const replies = (['listen', 'queue', 'admin'] as const).map(section => helpReply('user', section));
   const text = replies.map(reply => JSON.stringify(reply.embeds[0]!.toJSON())).join('\n');
   for (const command of commandHelpFields()) assert.ok(text.includes(command.name));
@@ -28,8 +28,7 @@ test('help sections cover every command with compact usage and stay within Disco
 });
 
 test('help is available without admin permissions or setup and replies privately', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
+  const store = await memoryStore();
   let deferred: unknown;
   let reply: unknown;
   const interaction = {
@@ -45,8 +44,7 @@ test('help is available without admin permissions or setup and replies privately
 
 
 test('help buttons switch sections in place and protect the original requester', async () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
+  const store = await memoryStore();
   let updated = false;
   let denied = false;
   const interaction = {

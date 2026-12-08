@@ -4,7 +4,7 @@ import { UserError } from './store.js';
 export interface Delivery {
   available(guildId: string): boolean;
   isMember(guildId: string, userId: string): Promise<boolean>;
-  send(guild: Guild, pick: Pick, noticeSent?: (messageId: string) => void, summaryPageSent?: (pagesSent: number) => void): Promise<string>;
+  send(guild: Guild, pick: Pick, noticeSent?: (messageId: string) => Promise<void> | void, summaryPageSent?: (pagesSent: number) => Promise<void> | void): Promise<string>;
 }
 
 export class Scheduler {
@@ -51,14 +51,14 @@ export class Scheduler {
   }
 
   private async performReroll(guildId: string, userId: string): Promise<void> {
-    for (const userId of this.store.queuedUsers(guildId)) {
-      if (!(await this.delivery.isMember(guildId, userId))) this.store.removeMember(guildId, userId);
+    for (const userId of await this.store.queuedUsers(guildId)) {
+      if (!(await this.delivery.isMember(guildId, userId))) await this.store.removeMember(guildId, userId);
     }
-    const pick = this.store.reserveNow(guildId, Date.now(), undefined, userId);
-    const guild = this.store.guild(guildId);
+    const pick = await this.store.reserveNow(guildId, Date.now(), undefined, userId);
+    const guild = await this.store.guild(guildId);
     try {
       const messageId = await this.deliver(guild, pick);
-      this.store.markSent(pick.id, messageId, guild.channel_id!);
+      await this.store.markSent(pick.id, messageId, guild.channel_id!);
     } catch (error) {
       this.report(error, guildId);
       throw new UserError('The reroll was saved, but Discord delivery failed. It will retry automatically; check /aotw status.');
@@ -72,24 +72,24 @@ export class Scheduler {
   }
 
   private async run(now: number): Promise<void> {
-    for (const guild of this.store.enabledGuilds()) {
+    for (const guild of await this.store.enabledGuilds()) {
       if (this.stopped) break;
       try {
         if (!this.delivery.available(guild.id)) continue;
-        let pick = this.store.pending(guild.id);
+        let pick = await this.store.pending(guild.id);
         if (!pick && guild.next_run !== null && guild.next_run <= now) {
           // Fetch individual members; no privileged Guild Members intent required.
           // Only definitive Unknown Member responses remove submissions.
-          for (const userId of this.store.queuedUsers(guild.id)) {
-            if (!(await this.delivery.isMember(guild.id, userId))) this.store.removeMember(guild.id, userId);
+          for (const userId of await this.store.queuedUsers(guild.id)) {
+            if (!(await this.delivery.isMember(guild.id, userId))) await this.store.removeMember(guild.id, userId);
           }
-          pick = this.store.reserveDue(guild.id, now);
+          pick = await this.store.reserveDue(guild.id, now);
         }
         // A command may have changed/paused settings during the membership fetch.
-        const current = this.store.guild(guild.id);
+        const current = await this.store.guild(guild.id);
         if (pick && current.enabled && current.channel_id) {
           const messageId = await this.deliver(current, pick);
-          this.store.markSent(pick.id, messageId, current.channel_id);
+          await this.store.markSent(pick.id, messageId, current.channel_id);
         }
       } catch (error) {
         this.report(error, guild.id);

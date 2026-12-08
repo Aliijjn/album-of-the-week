@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
-import { test, onTestFinished } from 'bun:test';
+import { test } from 'bun:test';
 import { PermissionsBitField, PermissionFlagsBits, type Client, type EmbedBuilder } from 'discord.js';
-import { Store, type AlbumSummary } from '../src/store.js';
+import type { AlbumSummary } from '../src/store.js';
+import { memoryStore } from './pglite.js';
 import { discordDelivery } from '../src/discord.js';
 import { Scheduler } from '../src/scheduler.js';
 
 for (const trigger of ['scheduled', 'reroll'] as const) {
   test(`${trigger} publishes the notice before sorted ratings and the next album and resumes a partially delivered summary`, async () => {
-    const store = new Store(':memory:');
-    onTestFinished(() => store.close());
-    store.configure('guild', 'channel', 'role', undefined, 0);
-    store.addAlbum('guild', 'submitter', 'Previous album', 'Artist');
+    const store = await memoryStore();
+    await store.configure('guild', 'channel', 'role', undefined, 0);
+    await store.addAlbum('guild', 'submitter', 'Previous album', 'Artist');
     type Payload = { content?: string; embeds?: EmbedBuilder[]; allowedMentions: unknown; nonce: string };
     const delivered: Payload[] = [];
     let failSecondPage = true;
@@ -28,28 +28,28 @@ for (const trigger of ['scheduled', 'reroll'] as const) {
     };
     const delivery = discordDelivery({ channels: { fetch: async () => channel } } as unknown as Client);
     const scheduler = new Scheduler(store, { ...delivery, available: () => true, isMember: async () => true }, () => {});
-    await scheduler.tick(store.guild('guild').next_run!);
+    await scheduler.tick((await store.guild('guild')).next_run!);
     assert.equal(delivered.length, 1, 'first-ever album has no preceding summary');
-    for (let i = 0; i < 65; i++) store.rate('guild', `rater-${String(i).padStart(2, '0')}`, i % 11);
-    store.configure('other', 'channel', 'role', undefined, 0);
-    store.addAlbum('other', 'other-user', 'Other server album', 'Artist');
-    const other = store.reserveNow('other');
-    store.markSent(other.id, 'other-message');
-    store.rate('other', 'outsider', 10);
-    store.addAlbum('guild', 'submitter', 'Next album', 'Artist');
+    for (let i = 0; i < 65; i++) await store.rate('guild', `rater-${String(i).padStart(2, '0')}`, i % 11);
+    await store.configure('other', 'channel', 'role', undefined, 0);
+    await store.addAlbum('other', 'other-user', 'Other server album', 'Artist');
+    const other = await store.reserveNow('other');
+    await store.markSent(other.id, 'other-message');
+    await store.rate('other', 'outsider', 10);
+    await store.addAlbum('guild', 'submitter', 'Next album', 'Artist');
     if (trigger === 'reroll') await assert.rejects(scheduler.reroll('guild', 'admin'), /retry automatically/);
-    else await scheduler.tick(store.guild('guild').next_run!);
-    const pending = store.pending('guild')!;
+    else await scheduler.tick((await store.guild('guild')).next_run!);
+    const pending = (await store.pending('guild'))!;
     assert.equal(pending.summary_pages_sent, 1);
     const snapshot = JSON.parse(pending.summary_json!) as AlbumSummary;
     assert.equal(snapshot.ratings.length, 65);
     assert.equal(snapshot.title, 'Previous album');
-    assert.equal(store.historyCount('guild'), 1);
-    assert.throws(() => store.rate('guild', 'late-rater', 4), /pending/);
+    assert.equal(await store.historyCount('guild'), 1);
+    await assert.rejects(() => store.rate('guild', 'late-rater', 4), /pending/);
     failSecondPage = false;
     await scheduler.tick(0);
-    assert.equal(store.historyCount('guild'), 2);
-    assert.equal(store.history('guild')[1]?.rating_count, 65);
+    assert.equal(await store.historyCount('guild'), 2);
+    assert.equal((await store.history('guild'))[1]?.rating_count, 65);
     const summaryStart = trigger === 'reroll' ? 2 : 1;
     const summaryPages = delivered.slice(summaryStart, summaryStart + 3);
     for (let i = 0; i < 3; i++) {
@@ -76,15 +76,14 @@ for (const trigger of ['scheduled', 'reroll'] as const) {
   });
 }
 
-test('a previous album without ratings still has a summary snapshot', () => {
-  const store = new Store(':memory:');
-  onTestFinished(() => store.close());
-  store.configure('g', 'channel', 'role', undefined, 0);
-  store.addAlbum('g', 'a', 'Unrated', 'Artist');
-  const first = store.reserveNow('g');
-  store.markSent(first.id, 'first');
-  store.addAlbum('g', 'a', 'Next', 'Artist');
-  const next = store.reserveNow('g');
+test('a previous album without ratings still has a summary snapshot', async () => {
+  const store = await memoryStore();
+  await store.configure('g', 'channel', 'role', undefined, 0);
+  await store.addAlbum('g', 'a', 'Unrated', 'Artist');
+  const first = await store.reserveNow('g');
+  await store.markSent(first.id, 'first');
+  await store.addAlbum('g', 'a', 'Next', 'Artist');
+  const next = await store.reserveNow('g');
   const snapshot = JSON.parse(next.summary_json!) as AlbumSummary;
   assert.equal(snapshot.average, null);
   assert.deepEqual(snapshot.ratings, []);
